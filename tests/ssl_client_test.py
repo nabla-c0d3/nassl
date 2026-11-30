@@ -1,5 +1,6 @@
 import base64
 import socket
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -599,7 +600,147 @@ def _get_ech_config_list_bytes(pem_path: Path = S_Server_OpenSSL_4_0_0.ECH_CONFI
 _STALE_ECH_CONFIG_PATH = S_Server_OpenSSL_4_0_0._ROOT_PATH / "ech-config-stale.pem"
 
 
+def _get_client_hello_extension(client_hello_record: bytes, extension_type: int) -> bytes:
+    """Return the data of the given extension in a TLS record containing a ClientHello."""
+    # Skip the record header (5 bytes), the handshake header (4 bytes), the version (2 bytes) and the random (32 bytes)
+    offset = 5 + 4 + 2 + 32
+    session_id_len = client_hello_record[offset]
+    offset += 1 + session_id_len
+    (cipher_suites_len,) = struct.unpack_from("!H", client_hello_record, offset)
+    offset += 2 + cipher_suites_len
+    compression_methods_len = client_hello_record[offset]
+    offset += 1 + compression_methods_len
+    (extensions_len,) = struct.unpack_from("!H", client_hello_record, offset)
+    offset += 2
+    extensions_end = offset + extensions_len
+    while offset < extensions_end:
+        ext_type, ext_len = struct.unpack_from("!HH", client_hello_record, offset)
+        offset += 4
+        if ext_type == extension_type:
+            return client_hello_record[offset : offset + ext_len]
+        offset += ext_len
+    raise ValueError(f"Extension {extension_type} not found in the ClientHello")
+
+
+def _get_groups_sent_in_client_hello(
+    ssl_client: SslClient_OpenSSL_4_0_0, server_sock: socket.socket
+) -> dict[str, list[int]]:
+    """Make the client send its ClientHello to server_sock and return the group IDs in its key_share and
+    supported_groups extensions.
+    """
+    # The server does not send anything back, so the handshake fails after the ClientHello was sent
+    server_sock.shutdown(socket.SHUT_WR)
+    with pytest.raises(IOError, match="peer did not send data back"):
+        ssl_client.do_handshake()
+
+    record = server_sock.recv(5)
+    (record_len,) = struct.unpack_from("!H", record, 3)
+    while len(record) < 5 + record_len:
+        record += server_sock.recv(5 + record_len - len(record))
+    assert record[0] == 0x16  # Handshake record
+    assert record[5] == 0x01  # ClientHello
+
+    # key_share extension: client_shares length (2 bytes), then a list of group (2 bytes), key length (2 bytes), key
+    key_share_ext = _get_client_hello_extension(record, 51)
+    key_share_groups = []
+    offset = 2
+    while offset < len(key_share_ext):
+        group_id, key_len = struct.unpack_from("!HH", key_share_ext, offset)
+        key_share_groups.append(group_id)
+        offset += 4 + key_len
+
+    # supported_groups extension: list length (2 bytes), then a list of groups (2 bytes each)
+    supported_groups_ext = _get_client_hello_extension(record, 10)
+    supported_groups = [group_id for (group_id,) in struct.iter_unpack("!H", supported_groups_ext[2:])]
+    return {"key_share": key_share_groups, "supported_groups": supported_groups}
+
+
+_X25519MLKEM768_ID = 0x11EC
+_X25519_ID = 0x001D
+_SECP256R1_ID = 0x0017
+
+
 class Test_SslClient_OpenSSL_4_0_0:
+    @pytest.mark.parametrize(
+        "all_groups, groups_with_key_share, expected_key_share_groups",
+        [
+            # Two key shares
+            (
+                [OpenSslGroupNameEnum.X25519MLKEM768, OpenSslGroupNameEnum.x25519, OpenSslGroupNameEnum.secp256r1],
+                [OpenSslGroupNameEnum.X25519MLKEM768, OpenSslGroupNameEnum.x25519],
+                [_X25519MLKEM768_ID, _X25519_ID],
+            ),
+            # One key share that is not for the first group
+            (
+                [OpenSslGroupNameEnum.x25519, OpenSslGroupNameEnum.X25519MLKEM768, OpenSslGroupNameEnum.secp256r1],
+                [OpenSslGroupNameEnum.X25519MLKEM768],
+                [_X25519MLKEM768_ID],
+            ),
+            # No key share specified: OpenSSL only sends a key share for the first group
+            (
+                [OpenSslGroupNameEnum.X25519MLKEM768, OpenSslGroupNameEnum.x25519, OpenSslGroupNameEnum.secp256r1],
+                None,
+                [_X25519MLKEM768_ID],
+            ),
+            (
+                [OpenSslGroupNameEnum.x25519, OpenSslGroupNameEnum.X25519MLKEM768, OpenSslGroupNameEnum.secp256r1],
+                None,
+                [_X25519_ID],
+            ),
+        ],
+    )
+    def test_set_groups_with_key_share(
+        self,
+        all_groups: list[OpenSslGroupNameEnum],
+        groups_with_key_share: list[OpenSslGroupNameEnum] | None,
+        expected_key_share_groups: list[int],
+    ) -> None:
+        # Given a TLS 1.3 client configured with some groups and key shares
+        client_sock, server_sock = socket.socketpair()
+        with client_sock, server_sock:
+            ssl_client = SslClient_OpenSSL_4_0_0(
+                tls_version=TlsVersionEnum.TLS_1_3,
+                underlying_socket=client_sock,
+                ssl_verify=OpenSslVerifyEnum.NONE,
+            )
+            ssl_client.set_groups_list(all_groups, groups_with_key_share)
+
+            # When the client sends its ClientHello
+            groups_in_client_hello = _get_groups_sent_in_client_hello(ssl_client, server_sock)
+
+        # Then it contains a key share for each expected group
+        assert groups_in_client_hello["key_share"] == expected_key_share_groups
+
+        # And all the groups are sent as supported groups, in the same order
+        all_group_ids = {
+            OpenSslGroupNameEnum.X25519MLKEM768: _X25519MLKEM768_ID,
+            OpenSslGroupNameEnum.x25519: _X25519_ID,
+            OpenSslGroupNameEnum.secp256r1: _SECP256R1_ID,
+        }
+        assert groups_in_client_hello["supported_groups"] == [all_group_ids[group] for group in all_groups]
+
+    def test_set_groups_with_key_share_not_in_all_groups(self) -> None:
+        # Given a TLS 1.3 client
+        ssl_client = SslClient_OpenSSL_4_0_0(tls_version=TlsVersionEnum.TLS_1_3, ssl_verify=OpenSslVerifyEnum.NONE)
+
+        # When setting a key share for a group that is not in the list of groups, it fails
+        with pytest.raises(ValueError, match="not in all_groups"):
+            ssl_client.set_groups_list(
+                [OpenSslGroupNameEnum.x25519, OpenSslGroupNameEnum.secp256r1],
+                groups_with_key_share=[OpenSslGroupNameEnum.X25519MLKEM768],
+            )
+
+    def test_set_groups_with_key_share_tls_1_2(self) -> None:
+        # Given a TLS 1.2 client
+        ssl_client = SslClient_OpenSSL_4_0_0(tls_version=TlsVersionEnum.TLS_1_2, ssl_verify=OpenSslVerifyEnum.NONE)
+
+        # When setting key shares, it fails because key shares only exist in TLS 1.3
+        with pytest.raises(ValueError, match="Key shares are not supported"):
+            ssl_client.set_groups_list(
+                [OpenSslGroupNameEnum.x25519, OpenSslGroupNameEnum.secp256r1],
+                groups_with_key_share=[OpenSslGroupNameEnum.x25519],
+            )
+
     def test_set_groups_secp192k1(self) -> None:
         # Given a server that supports a bunch of curves
         with S_Server_OpenSSL_1_1_1(
