@@ -1,6 +1,7 @@
 from nassl.ech_status_enum import OpenSslEchStatusEnum
 from nassl.ephemeral_key_info import OpenSslGroupNameEnum
 from nassl.openssl_1_1_1.ssl_client import SslClient_OpenSSL_1_1_1
+from nassl.tls_version_enum import TlsVersionEnum
 import nassl.openssl_4_0_0._nassl
 
 
@@ -20,20 +21,38 @@ class SslClient_OpenSSL_4_0_0(SslClient_OpenSSL_1_1_1):
             raise ValueError("Could not determine the group's name: OpenSSL returned NULL")
         return OpenSslGroupNameEnum[group_name_as_str]
 
-    def set_groups_list(self, all_groups: list[OpenSslGroupNameEnum]) -> None:
+    def set_groups_list(
+        self,
+        all_groups: list[OpenSslGroupNameEnum],
+        groups_with_key_share: list[OpenSslGroupNameEnum] | None = None,
+    ) -> None:
         """Set the groups to be used in the handshake.
 
         Raises a ValueError if a group is not valid for the TLS version this client was configured with; eg.
         SECP192R1 for TLS 1.3, or a "tls13"-only group for TLS 1.2 - see
         https://github.com/nabla-c0d3/sslyze/issues/722.
+
+        groups_with_key_share: the groups (all of them must be in all_groups) for which a key share will be sent in
+        the TLS 1.3 ClientHello; OpenSSL supports up to 4. If None, OpenSSL only sends a key share for the first
+        group in all_groups. Key shares only exist in TLS 1.3, hence a ValueError is raised for other TLS versions.
         """
         all_supported_groups = OpenSslGroupNameEnum.get_supported_by_tls_version(self._ssl_version)
         for group in all_groups:
             if group not in all_supported_groups:
                 raise ValueError(f'Group "{group.name}" is not supported for TLS version {self._ssl_version.name}')
 
+        if groups_with_key_share is not None:
+            if self._ssl_version != TlsVersionEnum.TLS_1_3:
+                raise ValueError(f"Key shares are not supported for TLS version {self._ssl_version.name}")
+            for group in groups_with_key_share:
+                if group not in all_groups:
+                    raise ValueError(f'Group "{group.name}" is in groups_with_key_share but not in all_groups')
+
         # The format is described here: https://docs.openssl.org/4.0/man3/SSL_CTX_set1_curves/
-        all_groups_as_str = ":".join(all_groups)
+        # A "*" prefix means that a key share will be sent for the group
+        all_groups_as_str = ":".join(
+            f"*{group}" if groups_with_key_share and group in groups_with_key_share else group for group in all_groups
+        )
         self._ssl.set1_groups_list(all_groups_as_str)
 
     def set_ech_config(self, ech_config_list: bytes) -> None:
