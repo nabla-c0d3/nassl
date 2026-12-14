@@ -316,6 +316,41 @@ class TestOnline_SslClient_OpenSSL_1_1_1_and_4_0_0:
             exms_support = ssl_client.get_extended_master_secret_support()
             assert exms_support == ExtendedMasterSecretSupportEnum.USED_IN_CURRENT_SESSION
 
+    def test_shutdown_sends_close_notify_so_the_session_can_be_resumed(self, ssl_client_cls: _SslClientTypes) -> None:
+        # Given an OpenSSL 4.0 server, which (unlike OpenSSL 1.1.1) removes a session from its cache if the
+        # connection ends without close_notify
+        with S_Server_OpenSSL_4_0_0() as server:
+
+            def connect(session_to_resume: Any = None) -> Any:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(5)
+                sock.connect((server.hostname, server.port))
+                ssl_client = ssl_client_cls(
+                    tls_version=TlsVersionEnum.TLS_1_2,
+                    underlying_socket=sock,
+                    ssl_verify=OpenSslVerifyEnum.NONE,
+                )
+                # Resume with the session ID only, which requires the server's session cache
+                ssl_client.disable_stateless_session_resumption()
+                if session_to_resume:
+                    ssl_client.set_session(session_to_resume)
+                try:
+                    ssl_client.do_handshake()
+                    session = ssl_client.get_session()
+                finally:
+                    ssl_client.shutdown()
+                return session
+
+            # When a client connects, shuts the connection down, and then connects again with the same session
+            first_session = connect()
+            second_session = connect(first_session)
+
+        # Then the server resumed the session: it kept the session ID
+        def session_id(session: Any) -> str:
+            return next(line for line in session.as_text().splitlines() if "Session-ID:" in line)
+
+        assert session_id(second_session) == session_id(first_session)
+
     def test_set_signature_algorithms(self, ssl_client_cls: _SslClientTypes) -> None:
         # Given a TLS server
         with S_Server_OpenSSL_1_1_1() as server:
