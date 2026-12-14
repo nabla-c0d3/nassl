@@ -317,8 +317,9 @@ class TestOnline_SslClient_OpenSSL_1_1_1_and_4_0_0:
             assert exms_support == ExtendedMasterSecretSupportEnum.USED_IN_CURRENT_SESSION
 
     def test_shutdown_sends_close_notify_so_the_session_can_be_resumed(self, ssl_client_cls: _SslClientTypes) -> None:
-        # Given a TLS server, which removes a session from its cache if the connection ends without close_notify
-        with S_Server_OpenSSL_1_1_1() as server:
+        # Given an OpenSSL 4.0 server, which (unlike OpenSSL 1.1.1) removes a session from its cache if the
+        # connection ends without close_notify
+        with S_Server_OpenSSL_4_0_0() as server:
 
             def connect(session_to_resume: Any = None) -> Any:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
