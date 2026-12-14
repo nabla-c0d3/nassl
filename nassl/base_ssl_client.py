@@ -295,6 +295,15 @@ class BaseSslClient(ABC):
                 pass
             else:
                 raise
+
+        # SSL_shutdown() only wrote the close_notify alert to the network BIO; send it to the peer. Without it,
+        # the server sees a truncated connection and OpenSSL-based servers remove the session from their cache
+        try:
+            self._flush_ssl_engine()
+        except IOError:
+            # The peer may already have closed the connection
+            pass
+
         if self._sock:
             self._sock.close()
 
